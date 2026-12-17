@@ -20,8 +20,13 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity implements Player.Listener {
-    private static final int BG = 0xff0e0f14, PANEL = 0xff191a21, INK = 0xff05060a,
-            ACCENT = 0xffbdb8ff, TEXT = 0xffefeffa, DIM = 0xffb2b2c9, SELECTED = 0xff36364f;
+    private int BG, PANEL, INK, ACCENT, TEXT, DIM, SELECTED;
+    private Palette palette;
+    private boolean hidden;
+    private LinearLayout lyricsPanel;
+    private View lyricsGap;
+    private TextView lyricsToggle, studioToggle;
+    private OnlinePanel online;
     private static final int AUDIO = 1, LRC = 2;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -37,7 +42,7 @@ public final class MainActivity extends Activity implements Player.Listener {
     private final TextView[] tabs = new TextView[3], lines = new TextView[3];
     private ImageView image;
     private SeekBar progress;
-    private TextView title, elapsed, length, play, shuffle, repeat, source, styleLabel, modeLabel, filter;
+    private TextView title, provider, elapsed, length, play, shuffle, repeat, source, styleLabel, modeLabel, filter;
     private EditText search;
     private ListView queue;
     private final ArrayList<Integer> indices = new ArrayList<>();
@@ -46,6 +51,12 @@ public final class MainActivity extends Activity implements Player.Listener {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("player", MODE_PRIVATE);
+        hidden = prefs.getBoolean("hideLyrics", false);
+        palette = Palette.ALL[prefs.getInt("palette", 0)];
+        BG = palette.bg(); PANEL = palette.panel(); INK = palette.ink(); ACCENT = palette.accent();
+        TEXT = palette.text(); DIM = palette.dim(); SELECTED = palette.selected();
+        if (Color.luminance(BG) > .5) getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         ru = prefs.getBoolean("ru", Locale.getDefault().getLanguage().equals("ru"));
         style = prefs.getInt("style", 0);
         mode = prefs.getInt("mode", 0);
@@ -54,6 +65,7 @@ public final class MainActivity extends Activity implements Player.Listener {
         getWindow().setNavigationBarColor(BG);
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         build(state == null ? 0 : state.getInt("page"));
+        online = new OnlinePanel(this, palette, ru, this::enqueue);
         SessionToken token = new SessionToken(this, new ComponentName(this, PlaybackService.class));
         pending = new MediaController.Builder(this, token).buildAsync();
         pending.addListener(() -> {
@@ -87,6 +99,7 @@ public final class MainActivity extends Activity implements Player.Listener {
     @Override protected void onDestroy() {
         if (player != null) player.removeListener(this);
         MediaController.releaseFuture(pending);
+        online.close();
         io.shutdownNow();
         super.onDestroy();
     }
@@ -182,7 +195,7 @@ public final class MainActivity extends Activity implements Player.Listener {
     private LinearLayout frame() {
         LinearLayout frame = layout(false);
         GradientDrawable border = box(INK, 7);
-        border.setStroke(dp(1), 0xff494862);
+        border.setStroke(dp(1), SELECTED);
         frame.setBackground(border);
         frame.setPadding(dp(6), dp(3), dp(6), dp(3));
         return frame;
@@ -193,13 +206,16 @@ public final class MainActivity extends Activity implements Player.Listener {
         boolean shortScreen = config.screenHeightDp < 540;
         LinearLayout page = layout(wide);
         LinearLayout art = add(page, frame(), 0);
-        add(art, text("COVER", 12, ACCENT), 22).setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        LinearLayout caption = add(art, layout(true), 36);
+        add(caption, new View(this), 80);
+        add(caption, text("COVER", 12, ACCENT), 0).setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        lyricsToggle = add(caption, action("", this::toggleLyrics), 80);
         image = add(art, new ImageView(this), 0);
         image.setContentDescription(tr("Сменить стиль","Change style"));
         image.setOnClickListener(v -> cycleArt());
         add(page, new View(this), 8);
         LinearLayout right = wide ? add(page, layout(false), 0) : page;
-        LinearLayout lrc = add(right, frame(), wide ? 0 : shortScreen ? 96 : 138);
+        LinearLayout lrc = lyricsPanel = add(right, frame(), wide ? 0 : shortScreen ? 96 : 138);
         TextView open = add(lrc, action("LYRICS   + LRC", () -> pick(LRC)), shortScreen ? 26 : 36);
         open.setOnLongClickListener(v -> {
             String key = "lyrics:"+current;
@@ -222,12 +238,14 @@ public final class MainActivity extends Activity implements Player.Listener {
                 else if (lyrics.lines.isEmpty()) pick(LRC);
             });
         }
-        add(right, new View(this), 8);
+        lyricsGap = add(right, new View(this), 8);
         LinearLayout controls = add(right, layout(false), shortScreen ? 118 : 179);
         controls.setBackground(box(PANEL, 16));
         controls.setPadding(dp(8), dp(4), dp(8), dp(5));
         title = add(controls, text("", 14, TEXT), 26);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        provider = add(controls,text("",12,DIM),18);
+        provider.setVisibility(View.GONE);
         bars = add(controls, new Bars(), 0);
         LinearLayout seek = add(controls, layout(true), shortScreen ? 32 : 44);
         elapsed = add(seek, text("00:00", 12, DIM), 46);
@@ -247,7 +265,10 @@ public final class MainActivity extends Activity implements Player.Listener {
         LinearLayout keys = add(controls, layout(true), shortScreen ? 46 : 56);
         shuffle = key(keys, "⇄", tr("Перемешать","Shuffle"), () ->
                 player.setShuffleModeEnabled(!player.getShuffleModeEnabled()));
-        key(keys, "Ι◀", tr("Предыдущий","Previous"), () -> player.seekToPrevious());
+        key(keys, "Ι◀", tr("Предыдущий","Previous"), () -> {
+            player.seekToPrevious();
+            if (player.getPlayWhenReady()) player.prepare();
+        });
         key(keys, "−5", tr("Назад 5 с","Back 5 s"), () -> player.seekTo(Math.max(0, player.getCurrentPosition()-5000)));
         play = key(keys, "▶", tr("Воспроизведение","Playback"), () -> {
             if (player.getPlayWhenReady() && player.getPlaybackState() != Player.STATE_ENDED) player.pause();
@@ -261,7 +282,10 @@ public final class MainActivity extends Activity implements Player.Listener {
         play.setTextColor(INK);
         key(keys, "+5", tr("Вперёд 5 с","Forward 5 s"), () ->
                 player.seekTo(Math.min(duration, player.getCurrentPosition()+5000)));
-        key(keys, "▶Ι", tr("Следующий","Next"), () -> player.seekToNextMediaItem());
+        key(keys, "▶Ι", tr("Следующий","Next"), () -> {
+            player.seekToNextMediaItem();
+            if (player.getPlayWhenReady()) player.prepare();
+        });
         repeat = key(keys, "↻", tr("Повтор","Repeat"), () ->
                 player.setRepeatMode(switch (player.getRepeatMode()) {
                     case Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL;
@@ -285,7 +309,13 @@ public final class MainActivity extends Activity implements Player.Listener {
         LinearLayout buttons = add(page, layout(true), 48);
         filter = add(buttons, action("", () -> { favorites = !favorites; reload(); }), 0);
         add(buttons, action(tr("+ Аудио","+ Audio"), () -> pick(AUDIO)), 0).setBackground(box(SELECTED, 22));
+        LinearLayout web = add(page, layout(true), 48);
+        add(web, action(tr("Поиск онлайн","Online search"), () -> online.search("")), 0);
+        add(web, action(tr("Плейлисты","Playlists"), () -> online.playlists()), 0);
         search = add(page, new EditText(this), 58);
+        search.setTextColor(TEXT);
+        search.setHintTextColor(DIM);
+        search.setBackgroundTintList(ColorStateList.valueOf(DIM));
         search.setHint(tr("Поиск по очереди","Search queue"));
         search.setTextSize(16);
         search.setSingleLine();
@@ -311,7 +341,9 @@ public final class MainActivity extends Activity implements Player.Listener {
                 TextView name = add(info, text(String.valueOf(item.mediaMetadata.title), 16, TEXT), 24);
                 name.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                 name.setTypeface(Typeface.DEFAULT_BOLD);
-                add(info, text(String.valueOf(item.mediaMetadata.artist), 13, DIM), 20).setGravity(Gravity.START);
+                String label = Catalog.label(item.mediaId, ru);
+                add(info, text(item.mediaMetadata.artist + (label.isEmpty() ? "" : " · "+label), 13, DIM), 20)
+                        .setGravity(Gravity.START);
                 info.setOnClickListener(v -> {
                     player.seekToDefaultPosition(index);
                     player.prepare();
@@ -323,6 +355,7 @@ public final class MainActivity extends Activity implements Player.Listener {
                     new AlertDialog.Builder(MainActivity.this).setTitle(item.mediaMetadata.title)
                             .setPositiveButton(tr("Убрать из очереди","Remove from queue"), (d,w) -> {
                                 player.removeMediaItem(index);
+                                if (!item.mediaId.startsWith("content:")) return;
                                 try {
                                     getContentResolver().releasePersistableUriPermission(Uri.parse(item.mediaId),
                                             Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -361,11 +394,23 @@ public final class MainActivity extends Activity implements Player.Listener {
         scroll.addView(page);
         page.setBackground(box(PANEL, 16));
         page.setPadding(dp(14), dp(12), dp(14), dp(12));
+        add(page, action(tr("Тема   ·   ","Theme   ·   ")+palette.name(), () -> {
+            String[] names = new String[Palette.ALL.length];
+            for (int i = 0; i < names.length; i++) names[i] = Palette.ALL[i].name();
+            new AlertDialog.Builder(this).setTitle(tr("Тема","Theme"))
+                    .setSingleChoiceItems(names, prefs.getInt("palette",0), (dialog, i) -> {
+                        dialog.dismiss();
+                        prefs.edit().putInt("palette",i).apply();
+                        recreate();
+                    }).show();
+        }), 48);
         add(page, action(tr("Язык   ·   Русский","Language   ·   English"), () -> {
             prefs.edit().putBoolean("ru", !ru).apply();
             recreate();
         }), 48).setBackground(box(SELECTED, 20));
         styleLabel = add(page, action("", this::cycleArt), 52);
+        studioToggle = add(page, action("", this::toggleLyrics), 48);
+        applyLyricsVisibility();
         modeLabel = add(page, action("", () -> {
             mode = (mode+1)%3;
             prefs.edit().putInt("mode", mode).apply();
@@ -407,6 +452,19 @@ public final class MainActivity extends Activity implements Player.Listener {
                 Uri.parse("https://github.com/kitrochii/KiZplayer-Android")))), 48);
         return scroll;
     }
+    private void toggleLyrics() {
+        hidden = !hidden;
+        prefs.edit().putBoolean("hideLyrics",hidden).apply();
+        applyLyricsVisibility();
+        if (player != null) updateTime();
+    }
+    private void applyLyricsVisibility() {
+        lyricsPanel.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        lyricsGap.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        lyricsToggle.setText(hidden ? "+ LRC" : "− LRC");
+        studioToggle.setText(hidden ? tr("Показать текст","Show lyrics") : tr("Скрыть текст","Hide lyrics"));
+        lyricsToggle.setContentDescription(studioToggle.getText());
+    }
     private void labels() {
         String[] styles = ru ? new String[]{"Пиксели","Мозаика","Символы","Точки","Штриховка","Эскиз","Оригинал"}
                 : new String[]{"Pixels","Mosaic","Characters","Dots","Hatching","Sketch","Original"};
@@ -423,6 +481,7 @@ public final class MainActivity extends Activity implements Player.Listener {
     private void loadArt() {
         int request = ++generation, selected = style;
         String id = current;
+        image.setTag(Catalog.hasArt(id) ? id : null);
         io.execute(() -> {
             Bitmap bitmap = Artwork.render(Artwork.load(this, id), selected);
             main.post(() -> {
@@ -447,6 +506,10 @@ public final class MainActivity extends Activity implements Player.Listener {
     @Override protected void onActivityResult(int kind, int result, Intent data) {
         super.onActivityResult(kind, result, data);
         if (result != RESULT_OK || data == null) return;
+        if (kind == OnlinePanel.FILE) {
+            if (data.getData() != null) online.importFile(data.getData());
+            return;
+        }
         LinkedHashSet<Uri> uris = new LinkedHashSet<>();
         if (data.getData() != null) uris.add(data.getData());
         ClipData clips = data.getClipData();
@@ -485,23 +548,60 @@ public final class MainActivity extends Activity implements Player.Listener {
             });
         });
     }
+    private void enqueue(List<Catalog.Song> songs, int start) {
+        if (player == null || songs.isEmpty()) return;
+        ArrayList<MediaItem> items = new ArrayList<>();
+        for (Catalog.Song song : songs) items.add(PlaybackService.track(song.key(),song.title(),song.artist()));
+        int first = player.getMediaItemCount();
+        if (items.size() <= first) {
+            for (int i = 0; i <= first-items.size(); i++) {
+                int j = 0;
+                while (j < items.size() && player.getMediaItemAt(i+j).mediaId.equals(items.get(j).mediaId)) j++;
+                if (j == items.size()) { first = i; break; }
+            }
+        }
+        if (first == player.getMediaItemCount()) player.addMediaItems(items);
+        favorites = false;
+        search.setText("");
+        player.seekToDefaultPosition(first+start);
+        player.prepare();
+        player.play();
+        pager.setCurrentItem(0);
+    }
     private void error() {
         Toast.makeText(this, tr("Не удалось открыть файл или плеер","Cannot open file or player"), Toast.LENGTH_LONG).show();
     }
     @Override public void onEvents(Player p, Player.Events events) {
-        if (events.contains(Player.EVENT_PLAYER_ERROR)) error();
+        if (events.contains(Player.EVENT_PLAYER_ERROR)) {
+            MediaItem item = p.getCurrentMediaItem();
+            if (item != null && item.mediaId.startsWith("kiz:"))
+                Toast.makeText(this,tr("Запись недоступна. Выберите другую через поиск онлайн.",
+                        "Recording unavailable. Try another result in online search."),Toast.LENGTH_LONG).show();
+            else error();
+        }
         refresh();
     }
     private void refresh() {
         MediaItem item = player.getCurrentMediaItem();
         if (item == null) return;
         boolean changed = !current.equals(item.mediaId);
-        if (changed) {
+        if (changed || (item.mediaId.startsWith("kiz:") && player.getPlaybackState() == Player.STATE_READY
+                && image.getTag() == null && Catalog.hasArt(item.mediaId))) {
             current = item.mediaId;
             image.setImageDrawable(null);
             loadArt();
             String by = String.valueOf(item.mediaMetadata.artist);
-            title.setText((by.isEmpty() ? "" : by+" — ")+item.mediaMetadata.title);
+        }
+        String by = String.valueOf(item.mediaMetadata.artist);
+        String label = Catalog.label(current,ru);
+        boolean separate = !label.isEmpty() && getResources().getConfiguration().screenHeightDp >= 540;
+        provider.setVisibility(separate ? View.VISIBLE : View.GONE);
+        if (separate) {
+            title.setText(item.mediaMetadata.title);
+            provider.setText(label+" · "+by);
+        } else {
+            title.setText(!label.isEmpty() ? label+" · "+item.mediaMetadata.title
+                    : (by.isEmpty() ? "" : by+" — ")+item.mediaMetadata.title);
         }
         long ms = Math.max(0, player.getDuration());
         if (changed || duration != ms) {
@@ -541,6 +641,7 @@ public final class MainActivity extends Activity implements Player.Listener {
             progress.setProgress((int)pos);
             elapsed.setText(clock(pos));
         }
+        if (hidden) return;
         int active = lyrics.current(pos);
         int start = Math.max(0, Math.min(active-1, lyrics.lines.size()-3));
         for (int j = 0; j < lines.length; j++) {

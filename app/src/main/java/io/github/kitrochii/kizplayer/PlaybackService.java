@@ -7,6 +7,9 @@ import androidx.media3.common.*;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.exoplayer.*;
 import androidx.media3.exoplayer.audio.*;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.ResolvingDataSource;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.*;
 import org.json.*;
 import java.util.ArrayList;
@@ -16,6 +19,14 @@ public final class PlaybackService extends MediaSessionService implements Player
     private MediaSession session;
     private ExoPlayer player;
     private SharedPreferences prefs;
+    private int failedMatches;
+    private final Runnable skipMissing = () -> {
+        if (player.getPlayerError() == null || !player.getPlayWhenReady() || !player.hasNextMediaItem()
+                || player.getRepeatMode() == Player.REPEAT_MODE_ONE) return;
+        failedMatches++;
+        player.seekToNextMediaItem();
+        player.prepare();
+    };
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final Runnable checkpoint = new Runnable() {
         public void run() {
@@ -42,7 +53,11 @@ public final class PlaybackService extends MediaSessionService implements Player
                         .setAudioProcessors(new AudioProcessor[]{new Signal()}).build();
             }
         };
-        player = new ExoPlayer.Builder(this, renderers).setAudioAttributes(AudioAttributes.DEFAULT, true)
+        ResolvingDataSource.Factory streams = new ResolvingDataSource.Factory(new DefaultDataSource.Factory(this),
+                spec -> "kiz".equals(spec.uri.getScheme())
+                        ? spec.withUri(android.net.Uri.parse(Catalog.resolve(spec.uri.toString()))) : spec);
+        player = new ExoPlayer.Builder(this, renderers).setMediaSourceFactory(new DefaultMediaSourceFactory(streams))
+                .setAudioAttributes(AudioAttributes.DEFAULT, true)
                 .setHandleAudioBecomingNoisy(true).setWakeMode(C.WAKE_MODE_LOCAL).build();
         restore();
         player.addListener(this);
@@ -64,13 +79,34 @@ public final class PlaybackService extends MediaSessionService implements Player
         player.setMediaItems(list, Math.min(list.size()-1, prefs.getInt("index", 0)), prefs.getLong("pos", 0));
         player.setRepeatMode(prefs.getInt("repeat", 0));
         player.setShuffleModeEnabled(prefs.getBoolean("shuffle", false));
-        player.prepare();
+        if (!player.getCurrentMediaItem().mediaId.startsWith("kiz:")) player.prepare();
     }
 
     private void savePosition() {
         prefs.edit().putInt("index", Math.max(0, player.getCurrentMediaItemIndex()))
                 .putLong("pos", player.getPlaybackState() == Player.STATE_ENDED ? 0 : player.getCurrentPosition())
                 .putInt("repeat", player.getRepeatMode()).putBoolean("shuffle", player.getShuffleModeEnabled()).apply();
+    }
+
+    @Override public void onPlayerError(PlaybackException error) {
+        MediaItem current = player.getCurrentMediaItem();
+        if (current != null && current.mediaId.startsWith("kiz://match/") && failedMatches < 2
+                && player.getPlayWhenReady() && player.hasNextMediaItem()
+                && player.getRepeatMode() != Player.REPEAT_MODE_ONE)
+            timer.postDelayed(skipMissing, 30000);
+    }
+
+    @Override public void onPlayWhenReadyChanged(boolean play, int reason) {
+        if (!play) timer.removeCallbacks(skipMissing);
+    }
+
+    @Override public void onMediaItemTransition(MediaItem item, int reason) {
+        timer.removeCallbacks(skipMissing);
+    }
+
+    @Override public void onPlaybackStateChanged(int state) {
+        if (state == Player.STATE_READY) failedMatches = 0;
+        if (state != Player.STATE_IDLE) timer.removeCallbacks(skipMissing);
     }
 
     @Override public void onEvents(Player p, Player.Events events) {
@@ -90,6 +126,7 @@ public final class PlaybackService extends MediaSessionService implements Player
     @Override public MediaSession onGetSession(MediaSession.ControllerInfo info) { return session; }
 
     @Override public void onDestroy() {
+        timer.removeCallbacks(skipMissing);
         timer.removeCallbacks(checkpoint);
         savePosition();
         player.removeListener(this);

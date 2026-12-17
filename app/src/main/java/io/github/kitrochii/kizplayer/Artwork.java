@@ -20,21 +20,25 @@ final class Artwork {
                 return BitmapFactory.decodeStream(stream);
             } catch (Exception ignored) { return null; }
         }
-        MediaMetadataRetriever reader = new MediaMetadataRetriever();
         try {
-            reader.setDataSource(context, Uri.parse(id));
-            byte[] data = reader.getEmbeddedPicture();
+            byte[] data;
+            if (id.startsWith("kiz:")) data = Catalog.art(id);
+            else {
+                MediaMetadataRetriever reader = new MediaMetadataRetriever();
+                try {
+                    reader.setDataSource(context, Uri.parse(id));
+                    data = reader.getEmbeddedPicture();
+                } finally { reader.release(); }
+            }
             if (data == null) return null;
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(data, 0, data.length, opts);
             opts.inJustDecodeBounds = false;
+            opts.inSampleSize = 1;
             while (max(opts.outWidth, opts.outHeight) / opts.inSampleSize > 1200) opts.inSampleSize *= 2;
             return BitmapFactory.decodeByteArray(data, 0, data.length, opts);
         } catch (Exception ignored) { return null; }
-        finally {
-            try { reader.release(); } catch (java.io.IOException ignored) {}
-        }
     }
 
     private static int light(int p) { return (3 * red(p) + 6 * green(p) + blue(p)) / 10; }

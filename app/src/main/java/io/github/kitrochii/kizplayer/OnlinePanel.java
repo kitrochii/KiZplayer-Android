@@ -157,40 +157,41 @@ final class OnlinePanel {
         open(tr("Поиск онлайн","Online search"),null);
         results.clear();
         int[] selected = {-1};
-        EditText query = input(tr("Трек или исполнитель","Track or artist"),initial,false,q -> runSearch(q,selected[0]));
+        EditText query = input(tr("Трек, исполнитель или ссылка","Track, artist or URL"),initial,false,q -> runSearch(q,selected[0]));
         LinearLayout sources = row();
-        String[] names = {tr("Все","All"),"Audius","Deezer","iTunes"};
+        String[] names = {tr("Поиск","Mix"),"YT Music","SC","Audius","Deezer","iTunes"};
+        int[] providers = {-1,Catalog.YT,Catalog.SC,0,1,2};
         for (int i=0; i<names.length; i++) {
             int index = i;
             TextView t = button(sources,names[i],() -> {
-                selected[0] = index-1;
+                selected[0] = providers[index];
                 for (int j=0; j<names.length; j++)
                     sources.getChildAt(j).setBackgroundColor(j == index ? colors.selected() : colors.bg());
                 String value = query.getText().toString().trim();
                 if (!value.isEmpty()) runSearch(value,selected[0]);
             });
-            t.setTextSize(14);
+            t.setTextSize(12);
             if (i==0) t.setBackgroundColor(colors.selected());
         }
         body();
-        status.setText(tr("Audius — полные треки. Deezer и iTunes — превью.",
-                "Full tracks on Audius. Previews on Deezer and iTunes."));
+        status.setText(tr("Поиск: YouTube Music, SoundCloud и Audius. Отдельно: превью Deezer и iTunes.",
+                "Mix: YouTube Music, SoundCloud and Audius. Separate previews on Deezer and iTunes."));
         if (!initial.isEmpty()) runSearch(initial,-1);
     }
     private void runSearch(String query,int source) {
         cancel();
-        int request = generation, total = source == -1 ? 3 : 1;
+        int[] providers = query.matches("(?i)https?://.*") ? new int[]{-2}
+                : source == -1 ? Catalog.FULL : new int[]{source};
+        int request = generation, total = providers.length;
         finished = failures = 0;
         results.clear();
         list.setAdapter(null);
         status.setText(tr("Поиск…","Searching…"));
-        for (int i=0; i<3; i++) {
-            if (source != -1 && i != source) continue;
-            int provider = i;
+        for (int provider : providers) {
             tasks.add(pool.submit(() -> {
                 List<Song> found = new ArrayList<>();
                 boolean failed;
-                try { found.addAll(Catalog.search(provider,query)); failed = false; }
+                try { found.addAll(provider == -2 ? MusicSearch.link(query) : Catalog.search(provider,query)); failed = false; }
                 catch (Exception e) { failed = true; }
                 boolean error = failed;
                 host.runOnUiThread(() -> {
@@ -198,6 +199,8 @@ final class OnlinePanel {
                     if (error) failures++;
                     finished++;
                     results.addAll(found);
+                    results.sort(Comparator.comparingInt(s -> s.key().startsWith("kiz://yt/") ? 0
+                            : s.key().startsWith("kiz://sc/") ? 1 : 2));
                     status.setText((finished < total ? tr("Поиск… ","Searching… ") : tr("Найдено: ","Found: "))
                             +results.size()+(failures == 0 ? "" : tr(" · Недоступно каталогов: "," · Catalogs unavailable: ")+failures));
                     if (found.isEmpty()) return;
@@ -214,7 +217,7 @@ final class OnlinePanel {
         }
     }
     private String detail(Song s) {
-        return Catalog.label(s.key(),ru)+"  ·  "+s.artist();
+        return Catalog.label(s.key(),ru)+(s.seconds()>0 ? String.format(Locale.ROOT,"  %d:%02d",s.seconds()/60,s.seconds()%60) : "")+"  ·  "+s.artist();
     }
 
     void playlists() {
@@ -313,13 +316,14 @@ final class OnlinePanel {
             JSONArray rows = new JSONObject(storage.getString(item.id,"")).getJSONArray("rows");
             for (int i=0; i<rows.length(); i++) {
                 JSONArray r = rows.getJSONArray(i);
-                songs.add(new Song(r.getString(0),r.getString(1),r.getString(2),r.getInt(3)));
+                Song song = new Song(r.getString(0),r.getString(1),r.getString(2),r.getInt(3));
+                songs.add(song.key().startsWith("kiz://dz/") ? Song.match(song.artist(),song.title(),song.seconds()) : song);
             }
         } catch (JSONException e) { return; }
         open(item.name,this::playlists);
         body();
-        status.setText(tr("Нажмите трек, чтобы запустить список. Подбор: Audius или превью Deezer/iTunes. Удерживайте трек для ручного поиска.",
-                "Tap to play the list. Matches use Audius or Deezer/iTunes previews. Hold a track to search manually."));
+        status.setText(tr("Подбор: YouTube Music, SoundCloud и Audius. Удерживайте трек для ручного поиска.",
+                "Matches use YouTube Music, SoundCloud and Audius. Hold a track to search manually."));
         rows(songs.size(),i -> (i+1)+". "+songs.get(i).title(),i -> detail(songs.get(i)),i -> {
             dialog.dismiss();
             enqueue.accept(songs,i);

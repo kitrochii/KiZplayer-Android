@@ -29,6 +29,10 @@ public final class MainActivity extends Activity implements Player.Listener {
     private OnlinePanel online;
     private static final int AUDIO = 1, LRC = 2;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService lyricIO = Executors.newFixedThreadPool(2);
+    private Future<?> lyricTask;
+    private int lyricGeneration;
+    private boolean findingLyrics;
     private final Handler main = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
     private ListenableFuture<MediaController> pending;
@@ -50,6 +54,7 @@ public final class MainActivity extends Activity implements Player.Listener {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        Extractor.attach(this);
         prefs = getSharedPreferences("player", MODE_PRIVATE);
         hidden = prefs.getBoolean("hideLyrics", false);
         palette = Palette.ALL[prefs.getInt("palette", 0)];
@@ -100,6 +105,8 @@ public final class MainActivity extends Activity implements Player.Listener {
         if (player != null) player.removeListener(this);
         MediaController.releaseFuture(pending);
         online.close();
+        lyricGeneration++;
+        lyricIO.shutdownNow();
         io.shutdownNow();
         super.onDestroy();
     }
@@ -219,7 +226,11 @@ public final class MainActivity extends Activity implements Player.Listener {
         TextView open = add(lrc, action("LYRICS   + LRC", () -> pick(LRC)), shortScreen ? 26 : 36);
         open.setOnLongClickListener(v -> {
             String key = "lyrics:"+current;
-            if (!prefs.contains(key)) return false;
+            if (!prefs.contains(key)) {
+                loadLyrics(true);
+                if (player != null) updateTime();
+                return true;
+            }
             new AlertDialog.Builder(this).setTitle(tr("Отвязать текст от трека?","Detach lyrics from track?"))
                     .setPositiveButton(android.R.string.ok, (d,w) -> {
                         prefs.edit().remove(key).apply();
@@ -491,11 +502,43 @@ public final class MainActivity extends Activity implements Player.Listener {
             });
         });
     }
-    private void loadLyrics() {
+    private void loadLyrics() { loadLyrics(false); }
+
+    private void loadLyrics(boolean retry) {
+        int token = ++lyricGeneration;
+        if (lyricTask != null) lyricTask.cancel(true);
+        findingLyrics = false;
         boolean demo = current.equals(PlaybackService.DEMO) && !prefs.contains("lyrics:"+current);
         lyrics = new Lyrics(prefs.getString("lyrics:"+current, demo ? Lyrics.DEMO : ""), duration);
         source.setText(lyrics.lines.isEmpty() ? "" : tr("Текст предоставлен · ","Lyrics provided by · ")
                 + (demo ? "KiZplayer" : tr("Файл","File")));
+        if (demo || prefs.contains("lyrics:"+current) || duration<=0 || player==null
+                || current.startsWith("kiz://dz/") || current.startsWith("kiz://it/")) return;
+        MediaItem item = player.getCurrentMediaItem();
+        if (item == null || item.mediaMetadata.title == null) return;
+        String by = item.mediaMetadata.artist == null ? "" : item.mediaMetadata.artist.toString();
+        LrcLib.Query query = LrcLib.query(item.mediaMetadata.title.toString(),by,duration);
+        String target = current;
+        findingLyrics = true;
+        source.setText(tr("Поиск текста · LRCLIB","Finding lyrics · LRCLIB"));
+        lyricTask = lyricIO.submit(() -> {
+            String result;
+            try { result = LrcLib.lookup(getCacheDir(),query,retry); }
+            catch (Exception e) { result = null; }
+            String raw = result;
+            main.post(() -> {
+                if (isDestroyed() || token != lyricGeneration || !target.equals(current)
+                        || prefs.contains("lyrics:"+target)) return;
+                findingLyrics = false;
+                if (raw == null) source.setText(tr("LRCLIB недоступен","LRCLIB unavailable"));
+                else if (raw.isEmpty()) source.setText(tr("LRCLIB · текст не найден","LRCLIB · no lyrics found"));
+                else {
+                    lyrics = new Lyrics(raw,duration);
+                    source.setText(tr("Текст предоставлен · LRCLIB","Lyrics provided by · LRCLIB"));
+                }
+                updateTime();
+            });
+        });
     }
     private void pick(int kind) {
         if (player == null) return;
@@ -551,7 +594,10 @@ public final class MainActivity extends Activity implements Player.Listener {
     private void enqueue(List<Catalog.Song> songs, int start) {
         if (player == null || songs.isEmpty()) return;
         ArrayList<MediaItem> items = new ArrayList<>();
-        for (Catalog.Song song : songs) items.add(PlaybackService.track(song.key(),song.title(),song.artist()));
+        for (Catalog.Song song : songs) {
+            Catalog.remember(song);
+            items.add(PlaybackService.track(song.key(),song.title(),song.artist()));
+        }
         int first = player.getMediaItemCount();
         if (items.size() <= first) {
             for (int i = 0; i <= first-items.size(); i++) {
@@ -590,7 +636,6 @@ public final class MainActivity extends Activity implements Player.Listener {
             current = item.mediaId;
             image.setImageDrawable(null);
             loadArt();
-            String by = String.valueOf(item.mediaMetadata.artist);
         }
         String by = String.valueOf(item.mediaMetadata.artist);
         String label = Catalog.label(current,ru);
@@ -598,7 +643,8 @@ public final class MainActivity extends Activity implements Player.Listener {
         provider.setVisibility(separate ? View.VISIBLE : View.GONE);
         if (separate) {
             title.setText(item.mediaMetadata.title);
-            provider.setText(label+" · "+by);
+            provider.setText(label+" · "+(player.getPlaybackState() == Player.STATE_BUFFERING
+                    ? tr("Загрузка…","Loading…") : by));
         } else {
             title.setText(!label.isEmpty() ? label+" · "+item.mediaMetadata.title
                     : (by.isEmpty() ? "" : by+" — ")+item.mediaMetadata.title);
@@ -649,7 +695,8 @@ public final class MainActivity extends Activity implements Player.Listener {
             TextView line = lines[j];
             boolean valid = i < lyrics.lines.size();
             String value = valid ? lyrics.lines.get(i).text() : "";
-            if (lyrics.lines.isEmpty() && j == 1) value = tr("Открыть текст · LRC / TXT","Open lyrics · LRC / TXT");
+            if (lyrics.lines.isEmpty() && j == 1) value = findingLyrics ? tr("Поиск · LRCLIB…","Searching · LRCLIB…")
+                    : tr("Открыть текст · LRC / TXT","Open lyrics · LRC / TXT");
             if (i == active) value = lyrics.reveal(i, pos, duration, mode);
             if (!TextUtils.equals(line.getText(), value)) line.setText(value);
             line.setTextColor(i == active ? TEXT : DIM);

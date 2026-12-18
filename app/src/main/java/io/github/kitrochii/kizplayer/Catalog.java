@@ -9,7 +9,8 @@ import java.util.*;
 
 /** Persistent IDs never contain expiring CDN links. Resolution runs on Media3's loader thread. */
 final class Catalog {
-    static final String[] SOURCES = {"Audius", "Deezer", "iTunes"};
+    static final int YT = 3, SC = 4;
+    static final int[] FULL = {YT, SC, 0};
     static final String AU = "https://api.audius.co/v1/", DZ = "https://api.deezer.com/",
             IT = "https://itunes.apple.com/";
     private static final Map<String, Hit> hits = Collections.synchronizedMap(
@@ -19,6 +20,22 @@ final class Catalog {
                 }
             });
     private record Hit(String provider, String url, String art, long time) {}
+    private static final Map<String,Song> recordings = Collections.synchronizedMap(new LinkedHashMap<>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<String,Song> eldest) { return size()>4096; }
+    });
+    static void remember(Song s) {
+        if (s.key.startsWith("kiz://yt/") || s.key.startsWith("kiz://sc/")) recordings.putIfAbsent(s.key,s);
+    }
+    static Song recording(String provider,String id,String artist,String title,int seconds,String art) {
+        Song song = new Song("kiz://"+provider+"/"+id,artist,title,seconds);
+        recordings.put(song.key,song);
+        synchronized (hits) {
+            Hit prior = hits.get(song.key);
+            if (prior == null || prior.art.isEmpty())
+                hits.put(song.key,new Hit(provider,"",art,0));
+        }
+        return song;
+    }
     record Song(String key, String artist, String title, int seconds) {
         static Song match(String artist, String title, int seconds) {
             String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
@@ -33,6 +50,8 @@ final class Catalog {
         String provider = hit == null ? key.split("/")[2] : hit.provider;
         if (provider.equals("match")) return ru ? "Подбор" : "Match";
         if (provider.equals("au")) return "Audius";
+        if (provider.equals("yt")) return "YouTube Music";
+        if (provider.equals("sc")) return "SoundCloud";
         return (provider.equals("dz") ? "Deezer" : "iTunes") + (ru ? " · превью" : " · preview");
     }
 
@@ -110,6 +129,8 @@ final class Catalog {
     }
 
     static List<Song> search(int source, String query) throws IOException, JSONException {
+        if (source == YT) return MusicSearch.youtube(query);
+        if (source == SC) return MusicSearch.soundcloudRows(Extractor.search(query));
         String q = URLEncoder.encode(query,"UTF-8");
         String url = switch (source) {
             case 0 -> AU+"tracks/search?query="+q+"&limit=25&app_name=KiZplayer";
@@ -134,6 +155,11 @@ final class Catalog {
     }
 
     static boolean matches(Song original, Song candidate) {
+        for (String marker : new String[]{"remix","live","slowed","sped up","instrumental","cover","nightcore","кавер","ремикс"}) {
+            String pattern = ".*\\b"+marker+"\\b.*";
+            if (original.title.toLowerCase(Locale.ROOT).matches(pattern)
+                    != candidate.title.toLowerCase(Locale.ROOT).matches(pattern)) return false;
+        }
         String title = norm(original.title), other = norm(candidate.title);
         String artist = norm(original.artist.split("[,;]",2)[0]), by = norm(candidate.artist);
         if (artist.isEmpty() || title.isEmpty() || !title.equals(other)) return false;
@@ -142,9 +168,51 @@ final class Catalog {
                 Math.abs(original.seconds-candidate.seconds) <= Math.max(15,original.seconds*.09);
     }
 
+    private static Hit extract(String key) throws IOException {
+        String[] parts = key.split("/");
+        String url = Extractor.download(parts[2],parts[3]);
+        Hit meta = hits.get(key);
+        String art = meta == null ? "" : meta.art;
+        if (art.isEmpty() && parts[2].equals("yt")) art = "https://i.ytimg.com/vi/"+parts[3]+"/hqdefault.jpg";
+        Hit hit = new Hit(parts[2],url,art,System.currentTimeMillis());
+        hits.put(key,hit);
+        return hit;
+    }
+
+    private static volatile long youtubeLoginUntil;
+    private static Hit full(String key) throws IOException {
+        try { return extract(key); }
+        catch (IOException e) {
+            // Cool down automatic matches only. Explicit selection always retries YouTube.
+            if (key.startsWith("kiz://yt/") && "login".equals(e.getMessage()))
+                youtubeLoginUntil = System.currentTimeMillis()+300_000;
+            throw e;
+        }
+    }
+
+    private static String alternative(String key, Song original, int skip) throws IOException {
+        String query = original.artist.split("[,;]",2)[0]+" "+norm(original.title);
+        for (int source : FULL) {
+            if (source == skip || (source == YT && System.currentTimeMillis()<youtubeLoginUntil)) continue;
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            try {
+                for (Song candidate : search(source,query)) if (matches(original,candidate)) {
+                    Hit result = source == 0 ? hits.get(candidate.key) : full(candidate.key);
+                    if (result == null) continue;
+                    hits.put(key,result);
+                    return result.url;
+                }
+            } catch (IOException | JSONException ignored) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            }
+        }
+        throw new FileNotFoundException("No full matching recording");
+    }
+
     static String resolve(String key) throws IOException {
         Hit known = hits.get(key);
-        if (known != null && System.currentTimeMillis()-known.time < 600_000) return known.url;
+        if (known != null && !known.url.isEmpty() && System.currentTimeMillis()-known.time < 600_000
+                && (!known.url.startsWith("file:") || new File(URI.create(known.url)).isFile())) return known.url;
         try {
             String[] parts = key.split("/");
             String id = parts[3];
@@ -152,18 +220,15 @@ final class Catalog {
                 case "match" -> {
                     String[] fields = new String(Base64.getUrlDecoder().decode(id),StandardCharsets.UTF_8).split("\n");
                     Song original = new Song(key,fields[0],fields[1],Integer.parseInt(fields[2]));
-                    String query = original.artist.split("[,;]",2)[0]+" "+norm(original.title);
-                    for (int i = 0; i < SOURCES.length; i++) {
-                        try {
-                            for (Song candidate : search(i,query)) if (matches(original,candidate)) {
-                                hits.put(key,hits.get(candidate.key));
-                                return hits.get(key).url;
-                            }
-                        } catch (IOException | JSONException ignored) {
-                            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-                        }
+                    return alternative(key,original,-1);
+                }
+                case "yt","sc" -> {
+                    try { return full(key).url; }
+                    catch (IOException e) {
+                        Song song = recordings.get(key);
+                        if (song == null || Thread.currentThread().isInterrupted()) throw e;
+                        return alternative(key,song,parts[2].equals("yt") ? YT : SC);
                     }
-                    throw new FileNotFoundException("No matching recording");
                 }
                 case "au" -> parse(0,new JSONObject(get(AU+"tracks/"+id+"?app_name=KiZplayer")).getJSONObject("data"));
                 case "dz" -> parse(1,new JSONObject(get(DZ+"track/"+id)));

@@ -3,18 +3,74 @@ plugins { id 'com.android.application' version '8.5.2' }
 android {
     namespace 'io.github.kitrochii.kizplayer'
     compileSdk 34
+    buildFeatures { buildConfig true }
     defaultConfig {
         applicationId 'io.github.kitrochii.kizplayer'
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName '0.2.0'
+        versionCode 3
+        versionName '0.3.0'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    sourceSets.main {
+        jniLibs.srcDir "$buildDir/generated/extractor/jni"
+        assets.srcDir "$buildDir/generated/extractor/assets"
+    }
+    packagingOptions.jniLibs {
+        useLegacyPackaging = true
+        keepDebugSymbols += ['**/libpython*.so', '**/libqjs.so']
+    }
 }
+
+// Keep Python/QuickJS in the APK. No runtime code downloads or external storage.
+def runtimeVersion = '0.18.1'
+def extractorVersion = '2026.12.12'
+def prepareExtractor = tasks.register('prepareExtractor') {
+    inputs.property('runtime', runtimeVersion)
+    inputs.property('yt-dlp', extractorVersion)
+    outputs.dir("$buildDir/generated/extractor")
+    doLast {
+        def artifact = { name, url, hash ->
+            def f = rootProject.file(".gradle/kiz/$name")
+            f.parentFile.mkdirs()
+            if (!f.exists()) {
+                def tmp = new File(f.parentFile, "${name}.tmp")
+                new URL(url).withInputStream { input -> tmp.withOutputStream { it << input } }
+                java.nio.file.Files.move(tmp.toPath(), f.toPath())
+            }
+            def digest = java.security.MessageDigest.getInstance('SHA-256')
+            f.withInputStream { stream ->
+                byte[] buf = new byte[65536]
+                for (int n; (n = stream.read(buf)) != -1;) digest.update(buf, 0, n)
+            }
+            if (digest.digest().encodeHex().toString() != hash) {
+                f.delete()
+                throw new GradleException("Checksum mismatch: $name")
+            }
+            f
+        }
+        def runtime = artifact("runtime-${runtimeVersion}.aar",
+            "https://repo.maven.apache.org/maven2/io/github/junkfood02/youtubedl-android/library/$runtimeVersion/library-${runtimeVersion}.aar",
+            '579b5fb480892b1abc2b218c2089699d52759cc8d7ba256bf876453f0365faef')
+        def tool = artifact("yt-dlp-$extractorVersion",
+            "https://github.com/yt-dlp/yt-dlp/releases/download/$extractorVersion/yt-dlp",
+            '64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf')
+        copy {
+            from zipTree(runtime)
+            include 'jni/**/libpython.so', 'jni/**/libpython.zip.so', 'jni/**/libqjs.so'
+            into "$buildDir/generated/extractor"
+        }
+        copy {
+            from tool
+            rename { 'yt-dlp' }
+            into "$buildDir/generated/extractor/assets"
+        }
+    }
+}
+preBuild.dependsOn prepareExtractor
 
 dependencies {
     implementation 'androidx.media3:media3-exoplayer:1.4.1'

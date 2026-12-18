@@ -36,6 +36,7 @@ public final class PlaybackService extends MediaSessionService implements Player
     };
 
     static MediaItem track(String uri, String title, String artist) {
+        Catalog.remember(new Catalog.Song(uri,artist,title,0));
         return new MediaItem.Builder().setMediaId(uri).setUri(uri)
                 .setMediaMetadata(new MediaMetadata.Builder().setTitle(title).setArtist(artist).build()).build();
     }
@@ -43,6 +44,7 @@ public final class PlaybackService extends MediaSessionService implements Player
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     @Override public void onCreate() {
         super.onCreate();
+        Extractor.attach(this);
         prefs = getSharedPreferences("player", MODE_PRIVATE);
         int[] gains = new int[5];
         for (int i = 0; i < gains.length; i++) gains[i] = prefs.getInt("eq"+i, 0);

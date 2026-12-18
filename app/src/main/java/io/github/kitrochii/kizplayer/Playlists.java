@@ -18,11 +18,15 @@ final class Playlists {
             if (!by.isEmpty() && !title.isEmpty() && by.length() < 500 && title.length() < 500)
                 tracks.add(Song.match(by,title,seconds));
         }
-        void split(String artist, String name, int seconds) {
+        void direct(String provider,String id,String artist, String name, int seconds,String image) {
             String[] pair = name.split(" [–—-] ",2);
             if (pair.length == 2) { artist = pair[0]; name = pair[1]; }
-            add(artist.replaceFirst(" - Topic$",""),name.replaceFirst(
-                    "(?i)\\s*[(\\[]?(official )?(music video|video|audio|lyric video|lyrics|visualizer)[)\\]]?$",""),seconds);
+            artist = artist.replaceFirst(" - Topic$","").trim();
+            name = name.replaceFirst(
+                    "(?i)\\s*[(\\[]?(official )?(music video|video|audio|lyric video|lyrics|visualizer)[)\\]]?$","").trim();
+            if (id.matches(provider.equals("yt") ? "[\\w-]{11}" : "\\d{1,20}"))
+                tracks.add(recording(provider,id,artist,name,seconds,image));
+            else add(artist,name,seconds);
         }
     }
 
@@ -114,9 +118,7 @@ final class Playlists {
                 if (rows.length() == 0) break;
                 for (int i=0; i<rows.length(); i++) {
                     JSONObject t = rows.getJSONObject(i);
-                    Song s = parse(1,t);
-                    if (s != null) album.tracks.add(s);
-                    else album.add(t.getJSONObject("artist").getString("name"),t.getString("title"),t.optInt("duration"));
+                    album.add(t.getJSONObject("artist").getString("name"),t.getString("title"),t.optInt("duration"));
                 }
                 offset += rows.length();
                 progress.accept(offset,total);
@@ -153,8 +155,8 @@ final class Playlists {
                 int misses = 0;
                 for (int j=0; j<rows.length(); j++) {
                     JSONObject t = rows.getJSONObject(j);
-                    if (t.has("title") && t.has("user")) album.split(t.getJSONObject("user").getString("username"),
-                            t.getString("title"),t.optInt("duration")/1000);
+                    if (t.has("title") && t.has("user")) album.direct("sc",t.optString("id"),t.getJSONObject("user").getString("username"),
+                            t.getString("title"),t.optInt("duration")/1000,t.optString("artwork_url").replace("-large.","-t500x500."));
                     else if (t.optLong("id") > 0 && misses < 3) {
                         // Hydration often contains only IDs beyond the first five tracks.
                         try {
@@ -164,7 +166,7 @@ final class Playlists {
                             String name = embed.getString("title");
                             String suffix = " by "+by;
                             if (name.endsWith(suffix)) name = name.substring(0,name.length()-suffix.length());
-                            album.split(by,name,0);
+                            album.direct("sc",t.optString("id"),by,name,0,embed.optString("thumbnail_url"));
                             misses = 0;
                         } catch (IOException | JSONException e) {
                             if (Thread.currentThread().isInterrupted()) throw e;
@@ -228,9 +230,9 @@ final class Playlists {
                     for (int k=0; k<rows.length(); k++) {
                         JSONObject t = rows.getJSONObject(k).optJSONObject("playlistVideoRenderer");
                         if (t != null && t.has("shortBylineText"))
-                            album.split(t.getJSONObject("shortBylineText").getJSONArray("runs").getJSONObject(0).getString("text"),
+                            album.direct("yt",t.optString("videoId"),t.getJSONObject("shortBylineText").getJSONArray("runs").getJSONObject(0).getString("text"),
                                     t.getJSONObject("title").getJSONArray("runs").getJSONObject(0).getString("text"),
-                                    t.optInt("lengthSeconds"));
+                                    t.optInt("lengthSeconds"),"");
                     }
                 } else if (item.has("lockupViewModel")) {
                     try {
@@ -239,7 +241,8 @@ final class Playlists {
                         String by = meta.getJSONObject("metadata").getJSONObject("contentMetadataViewModel")
                                 .getJSONArray("metadataRows").getJSONObject(0).getJSONArray("metadataParts")
                                 .getJSONObject(0).getJSONObject("text").getString("content");
-                        album.split(by,meta.getJSONObject("title").getString("content"),0);
+                        album.direct("yt",item.getJSONObject("lockupViewModel").optString("contentId"),
+                                by,meta.getJSONObject("title").getString("content"),0,"");
                     } catch (JSONException ignored) {}
                 }
             }
